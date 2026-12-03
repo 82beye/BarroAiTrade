@@ -22,7 +22,7 @@ def jwt_service():
 def app(jwt_service):
     user_db = {
         "alice": {"role": "trader", "password": "alice-pw"},
-        "bob": {"role": "admin", "password": "bob-pw", "mfa_secret": "JBSWY3DPEHPK3PXP"},
+        "bob": {"role": "admin", "password": "bob-pw", "mfa_secret": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"},
     }
     configure(jwt_service=jwt_service, user_db=user_db)
     fa = FastAPI()
@@ -105,9 +105,14 @@ class TestMFA:
         assert r.status_code == 401
 
     def test_mfa_verify_correct_otp(self, client, jwt_service):
-        # bob 의 mfa_secret = JBSWY3DPEHPK3PXP — 현재 시각 OTP 계산
+        # bob 의 mfa_secret — 현재 시각 OTP 계산.
+        # ★32자(160bit)★ pyotp 2.11+ 는 112bit 미만 시크릿을 거부한다
+        # ("Secrets must be at least 112 bits after decoding"). 종전 16자(80bit)
+        # 픽스처는 requirements 가 `pyotp>=2.9` 로만 핀돼 있어 CI 가 2.12 를 설치하면서
+        # 실패했다. 운영 경로는 MFAService.generate_secret()=random_base32()(160bit) 라
+        # 영향이 없었고, 테스트 픽스처만 실제 발급값과 같은 길이로 맞춘 것이다.
         access = jwt_service.encode_access("bob", Role.ADMIN)
-        code = MFAService.now_code(SecretStr("JBSWY3DPEHPK3PXP"))
+        code = MFAService.now_code(SecretStr("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"))
         r = client.post(
             "/api/auth/mfa/verify",
             json={"otp_code": code},
