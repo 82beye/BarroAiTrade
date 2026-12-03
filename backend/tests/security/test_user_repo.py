@@ -109,7 +109,7 @@ class TestUserRepo:
     async def test_update_mfa_secret(self, isolated_db, hasher):
         repo = UserRepository()
         await repo.insert(_user(pw_hash=hasher.hash("pw")))
-        ok = await repo.update_mfa_secret("alice", "JBSWY3DPEHPK3PXP")
+        ok = await repo.update_mfa_secret("alice", "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
         assert ok is True
         found = await repo.find_by_user_id("alice")
-        assert found.mfa_secret == "JBSWY3DPEHPK3PXP"
+        assert found.mfa_secret == "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
