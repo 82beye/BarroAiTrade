@@ -71,8 +71,10 @@ class _FakeTheme:
 @pytest.mark.asyncio
 async def test_refresh_all_themes_populates_cache(monkeypatch):
     from backend.api.routes import themes_calendar_news as tcn
+    from backend.core.scheduler import market_hours
 
     tcn._THEME_STOCKS_CACHE.clear()
+    monkeypatch.setattr(market_hours, "is_open_rush", lambda: False)
 
     async def _fake_fetch_themes():
         return [_FakeTheme(1), _FakeTheme(2)]
