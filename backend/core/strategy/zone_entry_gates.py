@@ -41,7 +41,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable, Optional, Sequence
 
 # 이 게이트가 적용되는 전략 (STRATEGY_ID 의 _v1 접미사 제거 기준)
@@ -54,6 +54,17 @@ ENV_REENTRY_LOOKBACK = "BARRO_ZONE_REENTRY_LOOKBACK_DAYS"
 ENV_SHADOW = "BARRO_ZONE_GATE_SHADOW"
 ENV_MOM_MAX = "BARRO_ZONE_MAX_MOM20_PCT"      # ③ 20일 모멘텀 상한(%). 0 또는 미설정 = OFF
 ENV_MOM_SHADOW = "BARRO_ZONE_MOM_GATE_SHADOW"  # ③만 측정 전용 (전역 SHADOW 와 독립)
+
+# ③ 전략별 오버라이드 — `BARRO_<PREFIX>_MAX_MOM20_PCT` / `_MOM_GATE_SHADOW`.
+#   [2026-12-04] 전역 env 는 ZONE_STRATEGIES 3전략에 동시 적용되는데, 실측에서
+#   ★전략별로 방향이 갈린다★. gold_zone 만 조이고 f_zone·sf_zone 은 건드리지 않기
+#   위해 전략별 해석을 추가했다. 근거·한계는 evaluate_momentum_gate docstring 참조.
+#   미설정 시 전역값으로 폴백하므로 ★머지만으로는 거동이 바이트 동일★하다(§2 S3).
+_STRATEGY_ENV_PREFIX = {
+    "f_zone": "BARRO_FZONE",
+    "sf_zone": "BARRO_SFZONE",
+    "gold_zone": "BARRO_GOLDZONE",
+}
 
 _TRUTHY = {"1", "true", "yes", "on", "y"}
 
@@ -95,9 +106,34 @@ class ZoneGateConfig:
     #   신규 게이트만 측정하려고 전역을 켜면 ★이미 차단 중이던 ①정배열까지 해제된다★
     #   (2026-11-06 Codex QA 에서 실측 발견 — 라이브 영향 있었음).
     mom_shadow: bool = False
+    # ③ 전략별 오버라이드. (전략키, 값) 쌍 — frozen dataclass 라 dict 대신 tuple.
+    #   빈 tuple = 오버라이드 없음 = 전역값만 사용(종전 거동).
+    mom_max_overrides: tuple[tuple[str, float], ...] = ()
+    mom_shadow_overrides: tuple[tuple[str, bool], ...] = ()
+
+    def effective_mom(self, strategy_id: str) -> tuple[float, bool]:
+        """전략별 (상한, shadow). 오버라이드가 없으면 전역값."""
+        key = (strategy_id or "").replace("_v1", "").replace("_v2", "")
+        mx = self.max_mom20_pct
+        sh = self.mom_shadow
+        for k, v in self.mom_max_overrides:
+            if k == key:
+                mx = v
+                break
+        for k, v in self.mom_shadow_overrides:
+            if k == key:
+                sh = v
+                break
+        return mx, sh
 
     def any_enabled(self) -> bool:
-        return self.trend_enabled or self.reentry_enabled or self.max_mom20_pct > 0
+        # 전역이 0 이어도 전략별 상한이 설정돼 있으면 평가해야 한다.
+        return (
+            self.trend_enabled
+            or self.reentry_enabled
+            or self.max_mom20_pct > 0
+            or any(v > 0 for _, v in self.mom_max_overrides)
+        )
 
 
 def config_from_env(env: Optional[dict] = None) -> ZoneGateConfig:
@@ -110,6 +146,16 @@ def config_from_env(env: Optional[dict] = None) -> ZoneGateConfig:
         shadow=_truthy(e, ENV_SHADOW),
         max_mom20_pct=max(0.0, _float(e, ENV_MOM_MAX, 0.0)),
         mom_shadow=_truthy(e, ENV_MOM_SHADOW),
+        mom_max_overrides=tuple(
+            (strat, max(0.0, _float(e, f"{pfx}_MAX_MOM20_PCT", 0.0)))
+            for strat, pfx in _STRATEGY_ENV_PREFIX.items()
+            if str(e.get(f"{pfx}_MAX_MOM20_PCT", "") or "").split("#", 1)[0].strip()
+        ),
+        mom_shadow_overrides=tuple(
+            (strat, _truthy(e, f"{pfx}_MOM_GATE_SHADOW"))
+            for strat, pfx in _STRATEGY_ENV_PREFIX.items()
+            if str(e.get(f"{pfx}_MOM_GATE_SHADOW", "") or "").split("#", 1)[0].strip()
+        ),
     )
 
 
@@ -236,13 +282,21 @@ def evaluate_zone_gates(
     """
     if not cfg.any_enabled() or not is_zone_strategy(strategy_id):
         return False, ""
+    _eff_mom_max, _eff_mom_shadow = cfg.effective_mom(strategy_id)
     reasons: list[str] = []
     enforcing = False          # 하나라도 '실차단' 게이트가 걸리면 True
     # (게이트 결과, 이 게이트만의 shadow 여부)
     for (blocked, reason), gate_shadow in (
         (evaluate_trend_gate(candles, cfg), False),
         (evaluate_reentry_gate(symbol, prior_symbols, cfg), False),
-        (evaluate_momentum_gate(candles, cfg), cfg.mom_shadow),
+        # ③ 은 전략별 상한·shadow 로 평가한다(미설정 전략은 전역값 = 종전 거동).
+        (
+            evaluate_momentum_gate(
+                candles,
+                replace(cfg, max_mom20_pct=_eff_mom_max, mom_shadow=_eff_mom_shadow),
+            ),
+            _eff_mom_shadow,
+        ),
     ):
         if not blocked:
             continue
